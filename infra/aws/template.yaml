@@ -1,0 +1,94 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Flash Sale Reservations - SQS + Lambda + S3 + IAM Reference Template
+
+Parameters:
+  PostgresConnectionString:
+    Type: String
+    NoEcho: true
+
+Resources:
+  ReservationDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: flash-sale-reservations-dlq
+      MessageRetentionPeriod: 1209600
+
+  ReservationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: flash-sale-reservations
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ReservationDlq.Arn
+        maxReceiveCount: 3
+
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "flash-sale-receipts-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ReservationProcessorLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FlashSaleLambdaLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ReservationQueue.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt ReservationDlq.Arn
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${ReceiptsBucket.Arn}/receipts/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "*"
+
+  ReservationProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: flash-sale-reservation-processor
+      Runtime: dotnet8
+      Handler: FlashSale.Lambda::FlashSale.Lambda.ReservationProcessorFunction::FunctionHandlerAsync
+      Role: !GetAtt ReservationProcessorLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 512
+      ReservedConcurrentExecutions: 20
+      Environment:
+        Variables:
+          POSTGRES_CONNECTION_STRING: !Ref PostgresConnectionString
+          S3_RECEIPTS_BUCKET: !Ref ReceiptsBucket
+      Events:
+        SqsTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ReservationQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
